@@ -276,6 +276,8 @@ class TranslatorStateMachineTest {
         assertEquals("Where is the restroom?", machine.uiState.value.liveTranslatedText)
 
         machine.onStopListening(SpeakerSide.LOCAL)
+        // Must immediately show TRANSLATING so UI never looks stuck while Whisper/SenseVoice finalizes
+        assertEquals(SessionPhase.TRANSLATING, machine.uiState.value.phase)
         advanceUntilIdle()
 
         val state = machine.uiState.value

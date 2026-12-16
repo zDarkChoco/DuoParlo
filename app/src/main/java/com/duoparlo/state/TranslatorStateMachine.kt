@@ -359,24 +359,35 @@ class TranslatorStateMachine(
 
     fun onStopListening(side: SpeakerSide) {
         val sessionId: Long
+        val sourceLang: Language
+        val targetLang: Language
         synchronized(stateLock) {
             val current = _uiState.value
             if (current.phase != SessionPhase.LISTENING || current.activeSpeaker != side) return
             if (isFinalizing) return
             isFinalizing = true
             sessionId = activeSessionId
+            sourceLang = current.languageFor(side)
+            targetLang = current.languageFor(side.opposite())
             liveTranslateJob?.cancel()
             liveTranslateJob = null
+            // Immediately enter TRANSLATING so the user sees instant progress feedback
+            // while final STT decoding and neural translation finish.
             _uiState.value = current.copy(
+                phase = SessionPhase.TRANSLATING,
                 isHandsFreeLocked = false,
                 audioLevel = 0f,
                 isLiveTranslating = false,
+                statusMessage = null,
+                errorMessage = null,
             )
         }
 
         scope.launch(ioDispatcher) {
             try {
-                val transcript = speechEngine.stopAndFinalize().trim()
+                val transcript = kotlinx.coroutines.withTimeout(FINALIZE_TIMEOUT_MS) {
+                    speechEngine.stopAndFinalize().trim()
+                }
                 if (transcript.isBlank()) {
                     synchronized(stateLock) {
                         if (activeSessionId == sessionId) {
@@ -394,22 +405,18 @@ class TranslatorStateMachine(
                                 partialTranscript = "",
                                 liveTranslatedText = "",
                                 isLiveTranslating = false,
-                                statusMessage = LocalizedStrings.noSpeechHint(current.languageFor(side)),
+                                statusMessage = LocalizedStrings.noSpeechHint(sourceLang),
                             )
                         }
                     }
                     return@launch
                 }
 
-                val sourceLang: Language
-                val targetLang: Language
+                val pair = TranslationPair(sourceLang, targetLang)
                 val cachedLiveTranslation: String?
                 synchronized(stateLock) {
                     if (activeSessionId != sessionId) return@launch
                     val current = _uiState.value
-                    sourceLang = current.languageFor(side)
-                    targetLang = current.languageFor(side.opposite())
-                    val pair = TranslationPair(sourceLang, targetLang)
                     cachedLiveTranslation = if (
                         lastLiveSourceText == transcript &&
                         lastLiveDirection == pair &&
@@ -428,13 +435,14 @@ class TranslatorStateMachine(
                     )
                 }
 
-                val pair = TranslationPair(sourceLang, targetLang)
                 val translated = cachedLiveTranslation ?: run {
                     val mtDir = modelRepository.getTranslationModelDir(pair)
                         ?: throw IllegalStateException(
                             "Translation pack for ${pair.nonEnglishLanguage.englishName} is not downloaded"
                         )
-                    translationEngine.translate(transcript, pair, mtDir)
+                    kotlinx.coroutines.withTimeout(TRANSLATE_TIMEOUT_MS) {
+                        translationEngine.translate(transcript, pair, mtDir)
+                    }
                 }
 
                 var preloadRequest: Pair<SpeechEngineType, Language>? = null
@@ -472,6 +480,25 @@ class TranslatorStateMachine(
                 }
                 preloadRequest?.let { (engine, lang) -> launchPreload(engine, lang) }
             } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (activeSessionId == sessionId) {
+                        val current = _uiState.value
+                        val restingPhase = if (current.history.isNotEmpty()) {
+                            SessionPhase.SWITCHED
+                        } else {
+                            SessionPhase.IDLE
+                        }
+                        _uiState.value = current.copy(
+                            phase = restingPhase,
+                            activeSpeaker = null,
+                            isHandsFreeLocked = false,
+                            audioLevel = 0f,
+                            partialTranscript = "",
+                            liveTranslatedText = "",
+                            isLiveTranslating = false,
+                        )
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 synchronized(stateLock) {
@@ -628,5 +655,7 @@ class TranslatorStateMachine(
     companion object {
         private const val LIVE_TRANSLATE_DEBOUNCE_MS = 180L
         private const val MAX_HISTORY_ITEMS = 40
+        private const val FINALIZE_TIMEOUT_MS = 25_000L
+        private const val TRANSLATE_TIMEOUT_MS = 25_000L
     }
 }

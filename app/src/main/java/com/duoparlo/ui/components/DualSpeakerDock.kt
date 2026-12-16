@@ -13,7 +13,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +20,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -40,8 +38,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -56,15 +56,16 @@ import com.duoparlo.domain.SpeakButtonGesturePolicy
 import com.duoparlo.domain.SpeakerSide
 import com.duoparlo.domain.TranslatorUiState
 import com.duoparlo.ui.theme.DuoParloColors
+import kotlinx.coroutines.CancellationException
 
 /**
- * Dual-speaker control dock placed on the User side so the User can trigger
- * both their own speech and the Local person's speech without requiring the Local
- * person to touch the device.
+ * Permanent dual-speaker control dock pinned to the bottom of the User side.
+ * Because it lives outside the animated 3/4 <-> 1/4 split panes and has a fixed height,
+ * the buttons NEVER shift position or dispose mid-gesture when panes switch.
  *
  * Each button supports BOTH:
- * - Quick tap (< 350 ms): locks microphone hands-free; tap again to stop.
- * - Press & hold (>= 350 ms): listens while held; release to finish.
+ * - Quick tap (< 350 ms): locks microphone hands-free; tap once more to stop.
+ * - Press & hold (>= 350 ms): listens while held (even if thumb drifts slightly); release to stop.
  */
 @Composable
 fun DualSpeakerDock(
@@ -125,10 +126,12 @@ private fun DualModeSpeakButton(
             uiState.phase == SessionPhase.SWITCHED ||
             isListeningForThisSide)
 
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentIsListening by rememberUpdatedState(isListeningForThisSide)
+    val currentIsLocked by rememberUpdatedState(isLockedForThisSide)
     val currentOnStart by rememberUpdatedState(onStartListening)
     val currentOnLock by rememberUpdatedState(onLockHandsFree)
     val currentOnStop by rememberUpdatedState(onStopListening)
-    val currentIsLocked by rememberUpdatedState(isLockedForThisSide)
 
     val idleContainerColor = when (side) {
         SpeakerSide.USER -> paneColors.userAccent
@@ -177,7 +180,7 @@ private fun DualModeSpeakButton(
         val infiniteTransition = rememberInfiniteTransition(label = "dockMicPulse")
         val animatedScale by infiniteTransition.animateFloat(
             initialValue = 1.0f,
-            targetValue = 1.03f,
+            targetValue = 1.025f,
             animationSpec = infiniteRepeatable(
                 animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse,
@@ -208,7 +211,7 @@ private fun DualModeSpeakButton(
 
     Surface(
         modifier = modifier
-            .heightIn(min = 66.dp)
+            .height(74.dp)
             .graphicsLayer {
                 scaleX = pulseScale
                 scaleY = pulseScale
@@ -216,23 +219,47 @@ private fun DualModeSpeakButton(
             .semantics {
                 contentDescription = "$primaryLabel. $secondaryLabel"
             }
-            .pointerInput(enabled, side) {
-                if (!enabled) return@pointerInput
+            // Key ONLY on `side` so pointerInput is NEVER restarted mid-gesture!
+            .pointerInput(side) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    val lockedOnDown = currentIsLocked
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!currentEnabled) return@awaitEachGesture
+
+                    val pointerId = down.id
+                    val wasListeningOnDown = currentIsListening
                     val downTimeMs = SystemClock.uptimeMillis()
 
-                    if (!lockedOnDown) {
+                    if (!wasListeningOnDown) {
                         currentOnStart()
                     }
 
-                    val upChange = waitForUpOrCancellation()
+                    var wasCancelled = false
+                    try {
+                        // Track this pointer until the finger physically lifts off the screen,
+                        // regardless of minor thumb drift outside the button edges.
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                wasCancelled = true
+                                break
+                            }
+                            if (!change.pressed) {
+                                break
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        if (!wasListeningOnDown && !currentIsLocked) {
+                            currentOnStop()
+                        }
+                        throw ce
+                    }
+
                     val heldDurationMs = SystemClock.uptimeMillis() - downTimeMs
                     val action = SpeakButtonGesturePolicy.classifyRelease(
-                        wasHandsFreeLockedOnDown = lockedOnDown,
+                        wasAlreadyListeningOnDown = wasListeningOnDown,
                         heldDurationMs = heldDurationMs,
-                        wasCancelled = upChange == null,
+                        wasCancelled = wasCancelled,
                     )
                     when (action) {
                         ReleaseGestureAction.LOCK_HANDS_FREE -> currentOnLock()
@@ -254,7 +281,7 @@ private fun DualModeSpeakButton(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(
@@ -309,22 +336,22 @@ private fun DualModeSpeakButton(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            if (isListeningForThisSide) {
+            // Always reserve the 4dp slot so the button never shifts height when listening starts
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.85f)
+                    .height(4.dp)
+                    .alpha(if (isListeningForThisSide) 1f else 0f)
+                    .clip(CircleShape)
+                    .background(contentColor.copy(alpha = 0.25f)),
+            ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.85f)
-                        .height(4.dp)
+                        .fillMaxWidth(animatedAudioLevel)
+                        .fillMaxHeight()
                         .clip(CircleShape)
-                        .background(contentColor.copy(alpha = 0.25f)),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedAudioLevel)
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .background(contentColor),
-                    )
-                }
+                        .background(contentColor),
+                )
             }
         }
     }

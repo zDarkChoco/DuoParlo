@@ -63,18 +63,16 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             TITLE="DuoParlo ${TAG}"
           else
-            TAG="v2.0.0-debug"
-            TITLE="DuoParlo v2.0.0 (Debug APK)"
+            TAG="v2.0.1-debug"
+            TITLE="DuoParlo v2.0.1 (Debug APK)"
           fi
 
           NOTES="$(printf '%s\n' \
-            'DuoParlo v2.0 — Offline Android face-to-face translator APK built via GitHub Actions.' \
+            'DuoParlo v2.0.1 — Bugfix release for DuoParlo v2.0.' \
             '' \
-            '- **Compact APK (~134 MB vs 396 MB previously)**: Download only the speech engine and languages you need in-app (Chinese, Japanese, Indonesian, Spanish, French, German).' \
-            '- **Better Non-Native English Recognition**: Powered by Sherpa-ONNX Whisper Base/Tiny & SenseVoice Multilingual int8 + soft audio gain normalization.' \
-            '- **Both Speaker Buttons on User Side**: Local speaker never needs to touch your phone.' \
-            '- **Tap-to-Lock & Hold-to-Release**: Quick tap locks hands-free mic (tap again to stop); hold listens until release.' \
-            '- **Live Real-Time Translation & History**: Shows real-time translation while you speak, real-time local speech recognition on the 180° Local screen, and preserves both previous and new translations.')"
+            '- **Fixed Button Position**: Pinned the User/Local control dock permanently at the bottom of the screen so buttons never jump or shift under your thumb when switching panes.' \
+            '- **Fixed Hold & Tap Gestures**: Releasing a hold now stops immediately (even if your thumb drifts slightly off the button edge); a single quick tap locks hands-free recording and a single second tap stops and translates.' \
+            '- **Fixed Local Stuck/No-Translate**: Immediately enters Translating state on stop, starts microphone capture before model switching so first words are not dropped, fixes SenseVoice multilingual switching, and adds finalization timeout protection.')"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${APK_PATH}" --clobber

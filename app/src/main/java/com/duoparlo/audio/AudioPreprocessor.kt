@@ -6,9 +6,9 @@ import kotlin.math.sqrt
 object AudioPreprocessor {
 
     private const val SAMPLE_RATE_HZ = 16_000
-    private const val NOISE_FLOOR_RMS = 0.0035f
+    private const val NOISE_FLOOR_RMS = 0.0018f
     private const val TARGET_PEAK = 0.78f
-    private const val MAX_GAIN = 4.5f
+    private const val MAX_GAIN = 6.0f
     private const val TRIM_WINDOW_SAMPLES = 320 // 20 ms at 16 kHz
     private const val TRIM_MARGIN_SAMPLES = 4_000 // 250 ms margin
 

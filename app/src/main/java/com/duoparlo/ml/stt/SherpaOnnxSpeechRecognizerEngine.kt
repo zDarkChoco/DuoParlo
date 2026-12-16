@@ -30,10 +30,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val stateMutex = Mutex()
+    private val captureMutex = Mutex()
     private val recognizerMutex = Mutex()
     private val captureEngine = AudioRecordCaptureEngine()
-    private val abortPendingStart = AtomicBoolean(false)
+    private val isStopping = AtomicBoolean(false)
 
     private val audioLock = Any()
     private var pcmSamples = FloatArray(INITIAL_BUFFER_CAPACITY)
@@ -42,10 +42,22 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
     private var recognizer: OfflineRecognizer? = null
     private var loadedKey: RecognizerKey? = null
 
+    @Volatile
     private var activeEngineType: SpeechEngineType? = null
+
+    @Volatile
+    private var activeModelDir: File? = null
+
+    @Volatile
     private var activeLanguage: Language? = null
+
     private var partialLoopJob: Job? = null
+
+    @Volatile
     private var lastPartialText: String = ""
+
+    @Volatile
+    private var lastDecodedSampleCount: Int = 0
 
     @Volatile
     private var isClosed: Boolean = false
@@ -56,12 +68,10 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
         language: Language,
     ) {
         if (isClosed) return
-        stateMutex.withLock {
-            if (isClosed) return@withLock
-            withContext(Dispatchers.IO) {
-                recognizerMutex.withLock {
-                    ensureRecognizerLoadedLocked(engineType, modelDir, language)
-                }
+        withContext(Dispatchers.IO) {
+            recognizerMutex.withLock {
+                if (isClosed) return@withLock
+                ensureRecognizerLoadedLocked(engineType, modelDir, language)
             }
         }
     }
@@ -74,26 +84,24 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
         onAudioLevel: (Float) -> Unit,
     ) {
         if (isClosed) return
-        abortPendingStart.set(false)
+        isStopping.set(false)
 
-        stateMutex.withLock {
-            if (isClosed) return@withLock
-            if (abortPendingStart.getAndSet(false)) return@withLock
+        captureMutex.withLock {
+            if (isClosed || isStopping.get()) return@withLock
 
             withContext(Dispatchers.IO) {
                 stopCaptureAndPartialLoopLocked()
-                if (abortPendingStart.getAndSet(false)) return@withContext
-
-                recognizerMutex.withLock {
-                    ensureRecognizerLoadedLocked(engineType, modelDir, language)
-                }
-                if (abortPendingStart.getAndSet(false)) return@withContext
+                if (isClosed || isStopping.get()) return@withContext
 
                 resetAudioBuffer()
                 activeEngineType = engineType
+                activeModelDir = modelDir
                 activeLanguage = language
                 lastPartialText = ""
+                lastDecodedSampleCount = 0
 
+                // Start microphone capture IMMEDIATELY before waiting on model load/switch
+                // so the first words are never dropped!
                 val started = captureEngine.start(
                     scope = engineScope,
                     onAudioChunk = { shorts, count, level ->
@@ -103,6 +111,7 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
                 )
                 if (!started) {
                     activeEngineType = null
+                    activeModelDir = null
                     activeLanguage = null
                     throw IllegalStateException("Could not start microphone capture")
                 }
@@ -114,18 +123,32 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
                 }
 
                 partialLoopJob = engineScope.launch {
-                    var lastDecodedSampleCount = 0
-                    while (isActive && captureEngine.isCapturing() && !isClosed) {
+                    // Ensure recognizer is loaded/configured for the target language in the background
+                    // while AudioRecord is already capturing audio!
+                    try {
+                        recognizerMutex.withLock {
+                            if (!isClosed) {
+                                ensureRecognizerLoadedLocked(engineType, modelDir, language)
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Recognizer load in partial loop failed: ${t.message}")
+                        return@launch
+                    }
+
+                    while (isActive && captureEngine.isCapturing() && !isStopping.get() && !isClosed) {
                         delay(pollIntervalMs)
-                        if (!captureEngine.isCapturing() || isClosed) break
+                        if (!captureEngine.isCapturing() || isStopping.get() || isClosed) break
 
                         val snapshot = snapshotSamplesIfNew(
                             lastCount = lastDecodedSampleCount,
                             minDeltaSamples = MIN_PARTIAL_DELTA_SAMPLES,
                         ) ?: continue
 
-                        lastDecodedSampleCount = snapshot.totalCount
                         if (!AudioPreprocessor.hasSpeechEnergy(snapshot.samples)) continue
+                        if (isStopping.get() || isClosed) break
 
                         val decoded = try {
                             decodeSamples(snapshot.samples, language)
@@ -136,9 +159,12 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
                             ""
                         }
 
+                        lastDecodedSampleCount = snapshot.totalCount
                         if (decoded.isNotBlank() && decoded != lastPartialText) {
                             lastPartialText = decoded
-                            onPartialResult(decoded)
+                            if (!isStopping.get()) {
+                                onPartialResult(decoded)
+                            }
                         }
                     }
                 }
@@ -147,24 +173,50 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
     }
 
     override suspend fun stopAndFinalize(): String {
-        abortPendingStart.set(true)
-        partialLoopJob?.cancel()
+        isStopping.set(true)
         captureEngine.stop()
 
-        return stateMutex.withLock {
-            abortPendingStart.set(false)
+        return captureMutex.withLock {
             withContext(Dispatchers.IO) {
                 stopCaptureAndPartialLoopLocked()
+
+                val engineType = activeEngineType
+                val modelDir = activeModelDir
                 val language = activeLanguage ?: Language.ENGLISH
                 val captured = snapshotAllSamplesAndClear()
                 val fallbackPartial = lastPartialText
+                val alreadyDecodedCount = lastDecodedSampleCount
+
                 activeEngineType = null
+                activeModelDir = null
                 activeLanguage = null
                 lastPartialText = ""
+                lastDecodedSampleCount = 0
+                isStopping.set(false)
 
-                if (captured.isEmpty()) return@withContext ""
+                if (captured.isEmpty()) return@withContext fallbackPartial
+
+                // If incremental decode already covered almost the entire utterance (within 0.30s),
+                // reuse it immediately so the user doesn't wait for a redundant second Whisper decode!
+                if (fallbackPartial.isNotBlank() &&
+                    captured.size - alreadyDecodedCount <= REUSE_PARTIAL_TAIL_SAMPLES
+                ) {
+                    return@withContext fallbackPartial
+                }
+
+                // Make sure recognizer is loaded for this exact session (handles fast tap-stop before partialLoop loaded)
+                if (engineType != null && modelDir != null) {
+                    recognizerMutex.withLock {
+                        if (!isClosed) {
+                            ensureRecognizerLoadedLocked(engineType, modelDir, language)
+                        }
+                    }
+                }
+
                 val processed = AudioPreprocessor.normalizeAndTrim(captured)
-                if (processed.isEmpty()) return@withContext ""
+                if (processed.isEmpty()) {
+                    return@withContext fallbackPartial
+                }
 
                 val finalDecoded = decodeSamples(processed, language)
                 if (finalDecoded.isNotBlank()) finalDecoded else fallbackPartial
@@ -173,14 +225,16 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
     }
 
     override fun cancel() {
-        abortPendingStart.set(true)
+        isStopping.set(true)
         partialLoopJob?.cancel()
         partialLoopJob = null
         captureEngine.cancel()
         resetAudioBuffer()
         activeEngineType = null
+        activeModelDir = null
         activeLanguage = null
         lastPartialText = ""
+        lastDecodedSampleCount = 0
     }
 
     override fun close() {
@@ -236,7 +290,9 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
 
         val config = buildRecognizerConfig(engineType, modelDir, targetKey.languageCode)
         val existing = recognizer
+        // Sherpa-ONNX setConfig supports hot-updating Whisper language without reloading weights.
         if (existing != null &&
+            (engineType == SpeechEngineType.WHISPER_BASE || engineType == SpeechEngineType.WHISPER_TINY) &&
             loadedKey?.engineType == targetKey.engineType &&
             loadedKey?.modelPath == targetKey.modelPath
         ) {
@@ -307,7 +363,8 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
 
     private fun resolveModelLanguageCode(engineType: SpeechEngineType, language: Language): String =
         when (engineType) {
-            SpeechEngineType.SENSE_VOICE -> language.senseVoiceCode ?: "auto"
+            // SenseVoice native "auto" handles EN/ZH/JA/KO/YUE seamlessly with zero reload delay
+            SpeechEngineType.SENSE_VOICE -> "auto"
             SpeechEngineType.WHISPER_BASE,
             SpeechEngineType.WHISPER_TINY -> language.whisperCode
         }
@@ -381,6 +438,7 @@ class SherpaOnnxSpeechRecognizerEngine : SpeechRecognizerEngine {
         private const val MAX_BUFFER_SAMPLES = 16_000 * 30 // 30 seconds max (~1.9 MB)
         private const val MIN_UTTERANCE_SAMPLES = 16_000 / 2 // 0.5 seconds
         private const val MIN_PARTIAL_DELTA_SAMPLES = 16_000 * 4 / 10 // 0.4 seconds
+        private const val REUSE_PARTIAL_TAIL_SAMPLES = 16_000 * 3 / 10 // 0.3 seconds
         private const val SENSE_VOICE_PARTIAL_INTERVAL_MS = 650L
         private const val WHISPER_TINY_PARTIAL_INTERVAL_MS = 950L
         private const val WHISPER_BASE_PARTIAL_INTERVAL_MS = 1_150L

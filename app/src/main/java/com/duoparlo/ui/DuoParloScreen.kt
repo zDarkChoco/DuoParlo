@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -22,9 +23,11 @@ import com.duoparlo.domain.Language
 import com.duoparlo.domain.SpeakerSide
 import com.duoparlo.domain.SpeechEngineType
 import com.duoparlo.domain.TranslatorUiState
+import com.duoparlo.ui.components.DualSpeakerDock
 import com.duoparlo.ui.components.LanguageManagerSheet
 import com.duoparlo.ui.components.MicPermissionCard
 import com.duoparlo.ui.components.SpeakerPane
+import com.duoparlo.ui.theme.DuoParloColors
 
 @Composable
 fun DuoParloScreen(
@@ -49,10 +52,11 @@ fun DuoParloScreen(
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val paneColors = DuoParloColors.pane
     val spec = uiState.paneLayoutSpec()
     val animatedUserWeight by animateFloatAsState(
         targetValue = spec.userWeight,
-        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
         label = "paneSplit",
     )
     val safeUserWeight = animatedUserWeight.coerceIn(0.01f, 0.99f)
@@ -68,43 +72,57 @@ fun DuoParloScreen(
                 .fillMaxSize()
                 .safeDrawingPadding(),
         ) {
-            // Top: Local pane rotated 180 degrees for face-to-face reading
-            SpeakerPane(
-                side = SpeakerSide.LOCAL,
-                uiState = uiState,
-                onStartListening = onStartListening,
-                onLockHandsFree = onLockHandsFree,
-                onStopListening = onStopListening,
-                onSwapLanguages = onSwapLanguages,
-                onOpenLanguageManager = onOpenLanguageManager,
-                onClearHistory = onClearHistory,
-                onDismissError = onDismissError,
+            // Animated split-screen display panes (Local rotated 180° on top, User upright below)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(animatedLocalWeight)
-                    .graphicsLayer { rotationZ = 180f },
-            )
+                    .weight(1f),
+            ) {
+                SpeakerPane(
+                    side = SpeakerSide.LOCAL,
+                    uiState = uiState,
+                    onSwapLanguages = onSwapLanguages,
+                    onOpenLanguageManager = onOpenLanguageManager,
+                    onClearHistory = onClearHistory,
+                    onDismissError = onDismissError,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(animatedLocalWeight)
+                        .graphicsLayer { rotationZ = 180f },
+                )
 
-            HorizontalDivider(
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant,
-            )
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
 
-            // Bottom: User pane upright (contains both User & Local speaker buttons)
-            SpeakerPane(
-                side = SpeakerSide.USER,
-                uiState = uiState,
-                onStartListening = onStartListening,
-                onLockHandsFree = onLockHandsFree,
-                onStopListening = onStopListening,
-                onSwapLanguages = onSwapLanguages,
-                onOpenLanguageManager = onOpenLanguageManager,
-                onClearHistory = onClearHistory,
-                onDismissError = onDismissError,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(safeUserWeight),
-            )
+                SpeakerPane(
+                    side = SpeakerSide.USER,
+                    uiState = uiState,
+                    onSwapLanguages = onSwapLanguages,
+                    onOpenLanguageManager = onOpenLanguageManager,
+                    onClearHistory = onClearHistory,
+                    onDismissError = onDismissError,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(safeUserWeight),
+                )
+            }
+
+            // Permanent, immovable bottom dock on the User side:
+            // stays at the exact same screen coordinates regardless of 3/4 <-> 1/4 split!
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = paneColors.userPaneBackground,
+            ) {
+                DualSpeakerDock(
+                    uiState = uiState,
+                    onStartListening = onStartListening,
+                    onLockHandsFree = onLockHandsFree,
+                    onStopListening = onStopListening,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
         }
 
         if (!uiState.hasMicPermission && !uiState.showLanguageManager) {

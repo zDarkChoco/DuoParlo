@@ -44,7 +44,7 @@ class LocalizedStringsAndLayoutTest {
         assertEquals(
             ReleaseGestureAction.LOCK_HANDS_FREE,
             SpeakButtonGesturePolicy.classifyRelease(
-                wasHandsFreeLockedOnDown = false,
+                wasAlreadyListeningOnDown = false,
                 heldDurationMs = 120L,
                 wasCancelled = false,
             ),
@@ -54,7 +54,7 @@ class LocalizedStringsAndLayoutTest {
         assertEquals(
             ReleaseGestureAction.STOP_LISTENING,
             SpeakButtonGesturePolicy.classifyRelease(
-                wasHandsFreeLockedOnDown = false,
+                wasAlreadyListeningOnDown = false,
                 heldDurationMs = 350L,
                 wasCancelled = false,
             ),
@@ -62,17 +62,17 @@ class LocalizedStringsAndLayoutTest {
         assertEquals(
             ReleaseGestureAction.STOP_LISTENING,
             SpeakButtonGesturePolicy.classifyRelease(
-                wasHandsFreeLockedOnDown = false,
+                wasAlreadyListeningOnDown = false,
                 heldDurationMs = 1500L,
                 wasCancelled = false,
             ),
         )
 
-        // Second tap while already locked stops listening even if quick
+        // Second tap while already listening ALWAYS stops even if quick
         assertEquals(
             ReleaseGestureAction.STOP_LISTENING,
             SpeakButtonGesturePolicy.classifyRelease(
-                wasHandsFreeLockedOnDown = true,
+                wasAlreadyListeningOnDown = true,
                 heldDurationMs = 80L,
                 wasCancelled = false,
             ),
@@ -82,7 +82,7 @@ class LocalizedStringsAndLayoutTest {
         assertEquals(
             ReleaseGestureAction.STOP_LISTENING,
             SpeakButtonGesturePolicy.classifyRelease(
-                wasHandsFreeLockedOnDown = false,
+                wasAlreadyListeningOnDown = false,
                 heldDurationMs = 100L,
                 wasCancelled = true,
             ),

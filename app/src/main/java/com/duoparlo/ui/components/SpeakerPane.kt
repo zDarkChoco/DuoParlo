@@ -57,9 +57,6 @@ import com.duoparlo.ui.theme.DuoParloColors
 fun SpeakerPane(
     side: SpeakerSide,
     uiState: TranslatorUiState,
-    onStartListening: (SpeakerSide) -> Unit,
-    onLockHandsFree: (SpeakerSide) -> Unit,
-    onStopListening: (SpeakerSide) -> Unit,
     onSwapLanguages: () -> Unit,
     onOpenLanguageManager: () -> Unit,
     onClearHistory: () -> Unit,
@@ -97,28 +94,24 @@ fun SpeakerPane(
         when (side) {
             SpeakerSide.USER -> {
                 if (!isExpanded) {
-                    // Collapsed 1/4 User pane: compact dual-speaker dock so User can always
-                    // trigger either User Speak (swapping back to 3/4 User) or Local Speak.
-                    Column(
+                    // Collapsed 1/4 User display pane above the permanent bottom dock:
+                    // shows compact live preview or latest turn while Local pane is expanded 3/4.
+                    CompactPanePreview(
+                        viewerSide = SpeakerSide.USER,
+                        language = language,
+                        uiState = uiState,
+                        cardSurface = cardSurface,
+                        accentColor = accentColor,
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        DualSpeakerDock(
-                            uiState = uiState,
-                            onStartListening = onStartListening,
-                            onLockHandsFree = onLockHandsFree,
-                            onStopListening = onStopListening,
-                        )
-                    }
+                            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp),
+                    )
                 } else {
-                    // Expanded 3/4 User pane: language bar + history & realtime translation + dual dock
+                    // Expanded 3/4 User pane: language bar + scrollable history & realtime translation
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (spec.userShowsLanguageBar) {
@@ -146,13 +139,6 @@ fun SpeakerPane(
                                 .fillMaxWidth()
                                 .weight(1f),
                         )
-
-                        DualSpeakerDock(
-                            uiState = uiState,
-                            onStartListening = onStartListening,
-                            onLockHandsFree = onLockHandsFree,
-                            onStopListening = onStopListening,
-                        )
                     }
                 }
             }
@@ -160,7 +146,8 @@ fun SpeakerPane(
             SpeakerSide.LOCAL -> {
                 // Local pane (rotated 180°): NEVER shows language selector or buttons.
                 if (!isExpanded) {
-                    LocalCompactPreview(
+                    CompactPanePreview(
+                        viewerSide = SpeakerSide.LOCAL,
                         language = language,
                         uiState = uiState,
                         cardSurface = cardSurface,
@@ -189,7 +176,8 @@ fun SpeakerPane(
 }
 
 @Composable
-private fun LocalCompactPreview(
+private fun CompactPanePreview(
+    viewerSide: SpeakerSide,
     language: Language,
     uiState: TranslatorUiState,
     cardSurface: Color,
@@ -198,45 +186,71 @@ private fun LocalCompactPreview(
 ) {
     val paneColors = DuoParloColors.pane
     val latestTurn = uiState.history.lastOrNull()
-    val liveUserTranslation =
-        if (uiState.phase == SessionPhase.LISTENING && uiState.activeSpeaker == SpeakerSide.USER) {
-            uiState.liveTranslatedText
-        } else {
-            ""
-        }
+    val otherSideSpeaking =
+        uiState.phase == SessionPhase.LISTENING && uiState.activeSpeaker == viewerSide.opposite()
+    val liveTranslationForViewer = if (otherSideSpeaking) uiState.liveTranslatedText else ""
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = cardSurface,
         border = BorderStroke(1.dp, paneColors.cardBorder),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.Start,
         ) {
             when {
-                liveUserTranslation.isNotBlank() -> {
+                liveTranslationForViewer.isNotBlank() -> {
                     Text(
                         text = LocalizedStrings.liveTranslationLabel(language),
                         style = MaterialTheme.typography.labelMedium,
                         color = accentColor,
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = liveUserTranslation,
-                        style = MaterialTheme.typography.titleLarge,
+                        text = liveTranslationForViewer,
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
 
+                otherSideSpeaking -> {
+                    val speakingLang = uiState.languageFor(viewerSide.opposite())
+                    Text(
+                        text = LocalizedStrings.listening(speakingLang),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = paneColors.listeningContainer,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = uiState.partialTranscript.ifBlank {
+                            LocalizedStrings.localWaitingHint(language)
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = paneColors.mutedText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                uiState.phase == SessionPhase.TRANSLATING -> {
+                    Text(
+                        text = LocalizedStrings.translating(language),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = accentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 latestTurn != null -> {
-                    val textForLocal = if (latestTurn.speakerSide == SpeakerSide.USER) {
+                    val textForViewer = if (latestTurn.speakerSide != viewerSide) {
                         latestTurn.translatedText
                     } else {
                         latestTurn.sourceText
@@ -248,7 +262,7 @@ private fun LocalCompactPreview(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = textForLocal,
+                        text = textForViewer,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,

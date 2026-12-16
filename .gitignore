@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+app/src/main/assets/models/
+*.apk
+*.aab
+*.hprof
+.DS_Store

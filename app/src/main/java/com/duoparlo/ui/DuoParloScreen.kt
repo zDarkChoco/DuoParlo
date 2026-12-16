@@ -18,22 +18,34 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
-import com.duoparlo.domain.ModelReadinessState
+import com.duoparlo.domain.Language
 import com.duoparlo.domain.SpeakerSide
+import com.duoparlo.domain.SpeechEngineType
 import com.duoparlo.domain.TranslatorUiState
+import com.duoparlo.ui.components.LanguageManagerSheet
 import com.duoparlo.ui.components.MicPermissionCard
-import com.duoparlo.ui.components.ModelSetupOverlay
 import com.duoparlo.ui.components.SpeakerPane
 
 @Composable
 fun DuoParloScreen(
     uiState: TranslatorUiState,
-    onPushToSpeakPressed: (SpeakerSide) -> Unit,
-    onPushToSpeakReleased: (SpeakerSide) -> Unit,
+    onStartListening: (SpeakerSide) -> Unit,
+    onLockHandsFree: (SpeakerSide) -> Unit,
+    onStopListening: (SpeakerSide) -> Unit,
     onSwapLanguages: () -> Unit,
+    onSelectLanguagePair: (Language) -> Unit,
+    onSelectSpeechEngine: (SpeechEngineType) -> Unit,
+    onClearHistory: () -> Unit,
+    onOpenLanguageManager: () -> Unit,
+    onDismissLanguageManager: () -> Unit,
+    onDownloadSpeechEngine: (SpeechEngineType) -> Unit,
+    onCancelSpeechDownload: (SpeechEngineType) -> Unit,
+    onDeleteSpeechEngine: (SpeechEngineType) -> Unit,
+    onDownloadLanguagePack: (Language) -> Unit,
+    onCancelLanguageDownload: (Language) -> Unit,
+    onDeleteLanguagePack: (Language) -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onRetryModelSetup: () -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -60,9 +72,12 @@ fun DuoParloScreen(
             SpeakerPane(
                 side = SpeakerSide.LOCAL,
                 uiState = uiState,
-                onPushToSpeakPressed = onPushToSpeakPressed,
-                onPushToSpeakReleased = onPushToSpeakReleased,
+                onStartListening = onStartListening,
+                onLockHandsFree = onLockHandsFree,
+                onStopListening = onStopListening,
                 onSwapLanguages = onSwapLanguages,
+                onOpenLanguageManager = onOpenLanguageManager,
+                onClearHistory = onClearHistory,
                 onDismissError = onDismissError,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -75,13 +90,16 @@ fun DuoParloScreen(
                 color = MaterialTheme.colorScheme.outlineVariant,
             )
 
-            // Bottom: User pane upright
+            // Bottom: User pane upright (contains both User & Local speaker buttons)
             SpeakerPane(
                 side = SpeakerSide.USER,
                 uiState = uiState,
-                onPushToSpeakPressed = onPushToSpeakPressed,
-                onPushToSpeakReleased = onPushToSpeakReleased,
+                onStartListening = onStartListening,
+                onLockHandsFree = onLockHandsFree,
+                onStopListening = onStopListening,
                 onSwapLanguages = onSwapLanguages,
+                onOpenLanguageManager = onOpenLanguageManager,
+                onClearHistory = onClearHistory,
                 onDismissError = onDismissError,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -89,7 +107,7 @@ fun DuoParloScreen(
             )
         }
 
-        if (!uiState.hasMicPermission && uiState.modelState is ModelReadinessState.Ready) {
+        if (!uiState.hasMicPermission && !uiState.showLanguageManager) {
             MicPermissionCard(
                 permissionPermanentlyDenied = uiState.permissionPermanentlyDenied,
                 onRequestMicPermission = onRequestMicPermission,
@@ -101,10 +119,18 @@ fun DuoParloScreen(
             )
         }
 
-        if (uiState.modelState !is ModelReadinessState.Ready) {
-            ModelSetupOverlay(
-                modelState = uiState.modelState,
-                onRetry = onRetryModelSetup,
+        if (uiState.showLanguageManager) {
+            LanguageManagerSheet(
+                uiState = uiState,
+                onSelectSpeechEngine = onSelectSpeechEngine,
+                onDownloadSpeechEngine = onDownloadSpeechEngine,
+                onCancelSpeechDownload = onCancelSpeechDownload,
+                onDeleteSpeechEngine = onDeleteSpeechEngine,
+                onSelectLanguagePair = onSelectLanguagePair,
+                onDownloadLanguagePack = onDownloadLanguagePack,
+                onCancelLanguageDownload = onCancelLanguageDownload,
+                onDeleteLanguagePack = onDeleteLanguagePack,
+                onDismiss = onDismissLanguageManager,
             )
         }
     }

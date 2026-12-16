@@ -28,7 +28,7 @@ class AudioRecordCaptureEngine {
     @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
-        onAudioChunk: (ShortArray, Int) -> Unit,
+        onAudioChunk: (ShortArray, Int, Float) -> Unit,
         onFinished: (() -> Unit)? = null,
     ): Boolean {
         if (capturing.get()) {
@@ -46,7 +46,7 @@ class AudioRecordCaptureEngine {
         }
 
         if (record == null) {
-            Log.e(TAG, "Unable to initialize AudioRecord with VOICE_RECOGNITION or MIC")
+            Log.e(TAG, "Unable to initialize AudioRecord with MIC or VOICE_RECOGNITION")
             return false
         }
 
@@ -84,7 +84,9 @@ class AudioRecordCaptureEngine {
                     }
 
                     if (readCount > 0) {
-                        onAudioChunk(sampleBuffer, readCount)
+                        val rms = AudioPreprocessor.computeRms(sampleBuffer, readCount)
+                        val level = AudioPreprocessor.rmsToMeterLevel(rms)
+                        onAudioChunk(sampleBuffer, readCount, level)
                     } else if (readCount < 0) {
                         if (readCount == AudioRecord.ERROR_DEAD_OBJECT) {
                             Log.w(TAG, "AudioRecord encountered ERROR_DEAD_OBJECT")
@@ -129,9 +131,10 @@ class AudioRecordCaptureEngine {
             maxOf(minBytes * 2, minChunkBytes)
         }
 
+        // Prefer MIC first to avoid overly aggressive vendor VOICE_RECOGNITION attenuation
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
         )
 
         for (source in sources) {
@@ -166,7 +169,6 @@ class AudioRecordCaptureEngine {
             ) {
                 record.stop()
             }
-        } catch (_: IllegalStateException) {
         } catch (_: Throwable) {
         }
     }

@@ -50,12 +50,23 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 DuoParloScreen(
                     uiState = uiState,
-                    onPushToSpeakPressed = viewModel::onPushToSpeakPressed,
-                    onPushToSpeakReleased = viewModel::onPushToSpeakReleased,
+                    onStartListening = viewModel::onStartListening,
+                    onLockHandsFree = viewModel::onLockHandsFree,
+                    onStopListening = viewModel::onStopListening,
                     onSwapLanguages = viewModel::onSwapLanguages,
+                    onSelectLanguagePair = viewModel::onSelectLanguagePair,
+                    onSelectSpeechEngine = viewModel::onSelectSpeechEngine,
+                    onClearHistory = viewModel::onClearHistory,
+                    onOpenLanguageManager = viewModel::onOpenLanguageManager,
+                    onDismissLanguageManager = viewModel::onDismissLanguageManager,
+                    onDownloadSpeechEngine = viewModel::onDownloadSpeechEngine,
+                    onCancelSpeechDownload = viewModel::onCancelSpeechDownload,
+                    onDeleteSpeechEngine = viewModel::onDeleteSpeechEngine,
+                    onDownloadLanguagePack = viewModel::onDownloadLanguagePack,
+                    onCancelLanguageDownload = viewModel::onCancelLanguageDownload,
+                    onDeleteLanguagePack = viewModel::onDeleteLanguagePack,
                     onRequestMicPermission = ::requestMicPermission,
                     onOpenAppSettings = ::openAppSettings,
-                    onRetryModelSetup = viewModel::retryModelSetup,
                     onDismissError = viewModel::onDismissError,
                 )
             }

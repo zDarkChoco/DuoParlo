@@ -4,9 +4,8 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import com.duoparlo.domain.ExtractedModelPaths
-import com.duoparlo.domain.TranslationDirection
 import com.duoparlo.domain.TranslationEngine
+import com.duoparlo.domain.TranslationPair
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,12 +14,11 @@ import java.io.File
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 
-class OpusMtTranslator() : TranslationEngine {
+class OpusMtTranslator : TranslationEngine {
 
     private val mutex = Mutex()
 
-    private var extractedPaths: ExtractedModelPaths? = null
-    private var loadedDirection: TranslationDirection? = null
+    private var loadedModelPath: String? = null
     private var tokenizer: MarianTokenizer? = null
     private var encoderSession: OrtSession? = null
     private var decoderSession: OrtSession? = null
@@ -28,15 +26,10 @@ class OpusMtTranslator() : TranslationEngine {
     @Volatile
     private var isClosed: Boolean = false
 
-    override suspend fun initialize(paths: ExtractedModelPaths) {
-        mutex.withLock {
-            extractedPaths = paths
-        }
-    }
-
     override suspend fun translate(
         text: String,
-        direction: TranslationDirection,
+        pair: TranslationPair,
+        modelDir: File,
     ): String {
         if (text.isBlank()) return ""
         if (isClosed) {
@@ -49,7 +42,7 @@ class OpusMtTranslator() : TranslationEngine {
             }
             withContext(Dispatchers.IO) {
                 try {
-                    ensureDirectionLoadedLocked(direction)
+                    ensureDirectionLoadedLocked(modelDir)
                     val activeTokenizer = tokenizer
                         ?: throw IllegalStateException("MarianTokenizer not loaded")
                     val encoder = encoderSession
@@ -57,7 +50,7 @@ class OpusMtTranslator() : TranslationEngine {
                     val decoder = decoderSession
                         ?: throw IllegalStateException("Decoder OrtSession not loaded")
 
-                    val encodedIds = activeTokenizer.encode(text, direction)
+                    val encodedIds = activeTokenizer.encode(text, pair)
                     if (encodedIds.isEmpty()) return@withContext ""
 
                     runGreedyInference(
@@ -66,7 +59,7 @@ class OpusMtTranslator() : TranslationEngine {
                         encoder = encoder,
                         decoder = decoder,
                         inputTokenIds = encodedIds,
-                        direction = direction,
+                        pair = pair,
                     )
                 } finally {
                     if (isClosed) {
@@ -89,8 +82,9 @@ class OpusMtTranslator() : TranslationEngine {
         }
     }
 
-    private fun ensureDirectionLoadedLocked(direction: TranslationDirection) {
-        if (loadedDirection == direction &&
+    private fun ensureDirectionLoadedLocked(modelDir: File) {
+        val canonicalPath = modelDir.canonicalPath
+        if (loadedModelPath == canonicalPath &&
             tokenizer != null &&
             encoderSession != null &&
             decoderSession != null
@@ -98,15 +92,7 @@ class OpusMtTranslator() : TranslationEngine {
             return
         }
 
-        val paths = extractedPaths
-            ?: throw IllegalStateException("OpusMtTranslator has not been initialized")
-
         closeActiveDirectionLocked()
-
-        val modelDir = when (direction) {
-            TranslationDirection.EN_TO_ZH -> paths.mtEnZhDir
-            TranslationDirection.ZH_TO_EN -> paths.mtZhEnDir
-        }
 
         val loadedTokenizer = MarianTokenizer(modelDir)
         val env = OrtEnvironment.getEnvironment()
@@ -134,7 +120,7 @@ class OpusMtTranslator() : TranslationEngine {
             tokenizer = loadedTokenizer
             encoderSession = createdEncoder
             decoderSession = createdDecoder
-            loadedDirection = direction
+            loadedModelPath = canonicalPath
         } catch (t: Throwable) {
             runCatching { createdDecoder?.close() }
             runCatching { createdEncoder?.close() }
@@ -148,7 +134,7 @@ class OpusMtTranslator() : TranslationEngine {
         decoderSession = null
         encoderSession = null
         tokenizer = null
-        loadedDirection = null
+        loadedModelPath = null
     }
 
     private fun runGreedyInference(
@@ -157,7 +143,7 @@ class OpusMtTranslator() : TranslationEngine {
         encoder: OrtSession,
         decoder: OrtSession,
         inputTokenIds: IntArray,
-        direction: TranslationDirection,
+        pair: TranslationPair,
     ): String {
         val seqLen = inputTokenIds.size
         val inputIdsArray = LongArray(seqLen) { inputTokenIds[it].toLong() }
@@ -291,13 +277,13 @@ class OpusMtTranslator() : TranslationEngine {
                     }
 
                     if (nextTokenId == tokenizer.eosTokenId) {
-                        return tokenizer.decode(generatedIds, direction.target)
+                        return tokenizer.decode(generatedIds, pair.target)
                     }
 
                     if (nextTokenId == previousTokenId) {
                         consecutiveRepeatCount++
                         if (consecutiveRepeatCount > MAX_CONSECUTIVE_IDENTICAL_TOKENS) {
-                            return tokenizer.decode(generatedIds, direction.target)
+                            return tokenizer.decode(generatedIds, pair.target)
                         }
                     } else {
                         previousTokenId = nextTokenId
@@ -323,7 +309,7 @@ class OpusMtTranslator() : TranslationEngine {
             }
         }
 
-        return tokenizer.decode(generatedIds, direction.target)
+        return tokenizer.decode(generatedIds, pair.target)
     }
 
     private fun runEncoder(

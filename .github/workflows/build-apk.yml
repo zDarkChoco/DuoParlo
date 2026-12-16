@@ -34,15 +34,17 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Download offline STT & Opus-MT models
-        run: bash scripts/download_models.sh
+      - name: Download Sherpa-ONNX AAR & test models
+        run: |
+          bash scripts/download_deps.sh
+          bash scripts/download_models.sh
 
       - name: Run unit tests
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest
 
-      - name: Build debug APK
+      - name: Build slim debug APK
         run: ./gradlew assembleDebug
 
       - name: Upload APK build artifact
@@ -61,16 +63,18 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             TITLE="DuoParlo ${TAG}"
           else
-            TAG="v1.0.0-debug"
-            TITLE="DuoParlo v1.0.0 (Debug APK)"
+            TAG="v2.0.0-debug"
+            TITLE="DuoParlo v2.0.0 (Debug APK)"
           fi
 
           NOTES="$(printf '%s\n' \
-            'Offline Android face-to-face English↔Chinese translator APK built automatically via GitHub Actions.' \
+            'DuoParlo v2.0 — Offline Android face-to-face translator APK built via GitHub Actions.' \
             '' \
-            '- Strictly offline: bundles Vosk small EN/ZH speech models and quantized Opus-MT EN↔ZH ONNX models.' \
-            '- Zero internet permission (RECORD_AUDIO only) and zero TTS/audio playback.' \
-            '- Portrait-locked Material 3 split-screen UI with 180° rotated Local pane and smooth 3/4 ↔ 1/4 turn switching.')"
+            '- **Compact APK (~134 MB vs 396 MB previously)**: Download only the speech engine and languages you need in-app (Chinese, Japanese, Indonesian, Spanish, French, German).' \
+            '- **Better Non-Native English Recognition**: Powered by Sherpa-ONNX Whisper Base/Tiny & SenseVoice Multilingual int8 + soft audio gain normalization.' \
+            '- **Both Speaker Buttons on User Side**: Local speaker never needs to touch your phone.' \
+            '- **Tap-to-Lock & Hold-to-Release**: Quick tap locks hands-free mic (tap again to stop); hold listens until release.' \
+            '- **Live Real-Time Translation & History**: Shows real-time translation while you speak, real-time local speech recognition on the 180° Local screen, and preserves both previous and new translations.')"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${APK_PATH}" --clobber

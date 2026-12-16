@@ -1,5 +1,3 @@
-# Keep ONNX Runtime and Vosk JNA classes
+# Keep ONNX Runtime and Sherpa-ONNX JNI classes
 -keep class ai.onnxruntime.** { *; }
--keep class org.vosk.** { *; }
--keep class com.sun.jna.** { *; }
--keepclassmembers class * extends com.sun.jna.Structure { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }

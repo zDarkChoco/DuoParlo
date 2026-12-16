@@ -1,7 +1,7 @@
 package com.duoparlo.ml.mt
 
 import com.duoparlo.domain.Language
-import com.duoparlo.domain.TranslationDirection
+import com.duoparlo.domain.TranslationPair
 import org.json.JSONObject
 import java.io.File
 import java.text.Normalizer
@@ -93,17 +93,21 @@ class MarianTokenizer(modelDir: File) {
         }
     }
 
-    fun encode(text: String, direction: TranslationDirection): IntArray {
+    fun encode(text: String, pair: TranslationPair): IntArray {
         val normalized = normalizeForSentencePiece(text)
         if (normalized.isEmpty()) return IntArray(0)
 
         val pieces = viterbiSegment(normalized)
-        val hasTargetPrefix = direction == TranslationDirection.EN_TO_ZH
-        val maxContentTokens = (maxLength - 1 - if (hasTargetPrefix) 1 else 0).coerceAtLeast(1)
+        val prefixId = if (pair.source == Language.ENGLISH && pair.target == Language.CHINESE) {
+            cmnHansTokenId ?: DEFAULT_CMN_HANS_TOKEN_ID
+        } else {
+            null
+        }
+        val maxContentTokens = (maxLength - 1 - if (prefixId != null) 1 else 0).coerceAtLeast(1)
 
         val tokenIds = ArrayList<Int>(pieces.size + 2)
-        if (hasTargetPrefix) {
-            tokenIds.add(cmnHansTokenId ?: DEFAULT_CMN_HANS_TOKEN_ID)
+        if (prefixId != null) {
+            tokenIds.add(prefixId)
         }
 
         val effectiveEosId = vocab[EOS_TOKEN] ?: eosTokenId
@@ -139,7 +143,7 @@ class MarianTokenizer(modelDir: File) {
         decoded = MULTI_SPACE_REGEX.replace(decoded, " ").trim()
         if (decoded.isEmpty()) return ""
 
-        if (targetLanguage == Language.CHINESE) {
+        if (targetLanguage.isCjkNoSpaceScript) {
             decoded = CJK_INNER_SPACE_REGEX.replace(decoded, "")
             decoded = SPACE_BEFORE_CJK_PUNCT_REGEX.replace(decoded, "")
             decoded = SPACE_AFTER_CJK_OPEN_PUNCT_REGEX.replace(decoded, "")
@@ -209,7 +213,6 @@ class MarianTokenizer(modelDir: File) {
         }
         reversed.reverse()
 
-        // Collapse consecutive <unk> pieces just as SentencePiece does
         val collapsed = ArrayList<String>(reversed.size)
         for (piece in reversed) {
             if (piece == UNK_TOKEN && collapsed.lastOrNull() == UNK_TOKEN) {
@@ -253,9 +256,11 @@ class MarianTokenizer(modelDir: File) {
         private const val UNK_PENALTY = -100.0
 
         private val MULTI_SPACE_REGEX = Regex("\\s+")
-        private val CJK_INNER_SPACE_REGEX = Regex("(?<=[\\u4e00-\\u9fff])\\s+(?=[\\u4e00-\\u9fff])")
+        private val CJK_INNER_SPACE_REGEX =
+            Regex("(?<=[\\u3040-\\u30ff\\u3400-\\u9fff])\\s+(?=[\\u3040-\\u30ff\\u3400-\\u9fff])")
         private val SPACE_BEFORE_CJK_PUNCT_REGEX = Regex("\\s+(?=[，。！？；：、）」》】”’])")
         private val SPACE_AFTER_CJK_OPEN_PUNCT_REGEX = Regex("(?<=[（「《【“‘])\\s+")
-        private val CJK_TO_PUNCT_SPACE_REGEX = Regex("(?<=[\\u4e00-\\u9fff])\\s+(?=[,.!?;:)])")
+        private val CJK_TO_PUNCT_SPACE_REGEX =
+            Regex("(?<=[\\u3040-\\u30ff\\u3400-\\u9fff])\\s+(?=[,.!?;:)])")
     }
 }

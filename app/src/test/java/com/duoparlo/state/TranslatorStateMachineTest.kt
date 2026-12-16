@@ -1,18 +1,23 @@
 package com.duoparlo.state
 
-import com.duoparlo.domain.ExtractedModelPaths
+import com.duoparlo.domain.DownloadState
 import com.duoparlo.domain.Language
 import com.duoparlo.domain.LocalizedStrings
-import com.duoparlo.domain.ModelReadinessState
+import com.duoparlo.domain.ModelDownloadRepository
 import com.duoparlo.domain.SessionPhase
 import com.duoparlo.domain.SpeakerSide
+import com.duoparlo.domain.SpeechEngineType
+import com.duoparlo.domain.SpeechModelPaths
 import com.duoparlo.domain.SpeechRecognizerEngine
-import com.duoparlo.domain.TranslationDirection
 import com.duoparlo.domain.TranslationEngine
+import com.duoparlo.domain.TranslationPair
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -21,396 +26,337 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TranslatorStateMachineTest {
 
+    private class FakeModelDownloadRepository(
+        initialSpeech: Map<SpeechEngineType, DownloadState> = mapOf(
+            SpeechEngineType.WHISPER_BASE to DownloadState.Downloaded,
+            SpeechEngineType.SENSE_VOICE to DownloadState.NotDownloaded,
+            SpeechEngineType.WHISPER_TINY to DownloadState.NotDownloaded,
+        ),
+        initialLanguages: Map<Language, DownloadState> = Language.downloadableLocalLanguages.associateWith {
+            if (it == Language.CHINESE) DownloadState.Downloaded else DownloadState.NotDownloaded
+        },
+    ) : ModelDownloadRepository {
+        private val _speech = MutableStateFlow(initialSpeech)
+        override val speechDownloads: StateFlow<Map<SpeechEngineType, DownloadState>> = _speech
+
+        private val _langs = MutableStateFlow(initialLanguages)
+        override val languageDownloads: StateFlow<Map<Language, DownloadState>> = _langs
+
+        private val _storage = MutableStateFlow(370L * 1024L * 1024L)
+        override val totalStorageBytes: StateFlow<Long> = _storage
+
+        override fun refreshInstalledStates() = Unit
+
+        override fun getSpeechModelPaths(engine: SpeechEngineType): SpeechModelPaths? =
+            if (_speech.value[engine] is DownloadState.Downloaded) {
+                SpeechModelPaths(engine, File("/tmp/fake-stt/${engine.id}"))
+            } else {
+                null
+            }
+
+        override fun getTranslationModelDir(pair: TranslationPair): File? =
+            if (_langs.value[pair.nonEnglishLanguage] is DownloadState.Downloaded) {
+                File("/tmp/fake-mt/${pair.dirName}")
+            } else {
+                null
+            }
+
+        override suspend fun downloadSpeechEngine(engine: SpeechEngineType) {
+            _speech.value = _speech.value + (engine to DownloadState.Downloaded)
+        }
+
+        override fun cancelSpeechDownload(engine: SpeechEngineType) = Unit
+
+        override suspend fun deleteSpeechEngine(engine: SpeechEngineType) {
+            _speech.value = _speech.value + (engine to DownloadState.NotDownloaded)
+        }
+
+        override suspend fun downloadLanguagePack(language: Language) {
+            _langs.value = _langs.value + (language to DownloadState.Downloaded)
+        }
+
+        override fun cancelLanguageDownload(language: Language) = Unit
+
+        override suspend fun deleteLanguagePack(language: Language) {
+            _langs.value = _langs.value + (language to DownloadState.NotDownloaded)
+        }
+    }
+
     private class FakeSpeechRecognizerEngine : SpeechRecognizerEngine {
-        val preloadedLanguages = mutableListOf<Language>()
-        val startedLanguages = mutableListOf<Language>()
+        val preloaded = mutableListOf<Pair<SpeechEngineType, Language>>()
+        val started = mutableListOf<Pair<SpeechEngineType, Language>>()
         var partialToEmit: String? = null
+        var audioLevelToEmit: Float? = null
         var finalResult: String = ""
-        var stopError: Throwable? = null
         var lastPartialCallback: ((String) -> Unit)? = null
 
-        override suspend fun initialize(paths: ExtractedModelPaths) = Unit
-
-        override suspend fun preloadLanguage(language: Language) {
-            preloadedLanguages += language
+        override suspend fun preload(engineType: SpeechEngineType, modelDir: File, language: Language) {
+            preloaded += engineType to language
         }
 
         override suspend fun startListening(
+            engineType: SpeechEngineType,
+            modelDir: File,
             language: Language,
             onPartialResult: (String) -> Unit,
+            onAudioLevel: (Float) -> Unit,
         ) {
-            startedLanguages += language
+            started += engineType to language
             lastPartialCallback = onPartialResult
+            audioLevelToEmit?.let(onAudioLevel)
             partialToEmit?.let(onPartialResult)
         }
 
-        override suspend fun stopAndFinalize(): String {
-            stopError?.let { throw it }
-            return finalResult
-        }
-
+        override suspend fun stopAndFinalize(): String = finalResult
         override fun cancel() = Unit
-
         override fun close() = Unit
     }
 
     private class FakeTranslationEngine : TranslationEngine {
-        val calls = mutableListOf<Pair<String, TranslationDirection>>()
+        val calls = mutableListOf<Pair<String, TranslationPair>>()
         var nextResult: String = ""
+        var resultsByInput: MutableMap<String, String> = mutableMapOf()
         var nextError: Throwable? = null
         var translateGate: CompletableDeferred<Unit>? = null
 
-        override suspend fun initialize(paths: ExtractedModelPaths) = Unit
-
-        override suspend fun translate(text: String, direction: TranslationDirection): String {
-            calls += text to direction
+        override suspend fun translate(text: String, pair: TranslationPair, modelDir: File): String {
+            calls += text to pair
             translateGate?.await()
             nextError?.let { throw it }
-            return nextResult
+            return resultsByInput[text] ?: nextResult
         }
 
         override fun close() = Unit
     }
 
     private fun TestScope.createReadyStateMachine(
-        speechEngine: FakeSpeechRecognizerEngine = FakeSpeechRecognizerEngine(),
-        translationEngine: FakeTranslationEngine = FakeTranslationEngine(),
+        repo: FakeModelDownloadRepository = FakeModelDownloadRepository(),
+        speech: FakeSpeechRecognizerEngine = FakeSpeechRecognizerEngine(),
+        mt: FakeTranslationEngine = FakeTranslationEngine(),
     ): Triple<TranslatorStateMachine, FakeSpeechRecognizerEngine, FakeTranslationEngine> {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val machine = TranslatorStateMachine(
-            speechEngine = speechEngine,
-            translationEngine = translationEngine,
+            modelRepository = repo,
+            speechEngine = speech,
+            translationEngine = mt,
             scope = this,
             ioDispatcher = dispatcher,
+            observerScope = backgroundScope,
         )
-        machine.onModelStateChanged(ModelReadinessState.Ready)
         machine.onMicPermissionResult(granted = true)
-        return Triple(machine, speechEngine, translationEngine)
+        advanceUntilIdle()
+        return Triple(machine, speech, mt)
     }
 
     @Test
-    fun initialState_isIdleUserActiveThreeQuarterSplitEnglishAndChinese() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
+    fun missingModels_opensLanguageManagerInsteadOfListening() = runTest {
+        val emptyRepo = FakeModelDownloadRepository(
+            initialSpeech = SpeechEngineType.entries.associateWith { DownloadState.NotDownloaded },
+            initialLanguages = Language.downloadableLocalLanguages.associateWith { DownloadState.NotDownloaded },
+        )
+        val speech = FakeSpeechRecognizerEngine()
         val machine = TranslatorStateMachine(
-            speechEngine = FakeSpeechRecognizerEngine(),
+            modelRepository = emptyRepo,
+            speechEngine = speech,
             translationEngine = FakeTranslationEngine(),
             scope = this,
-            ioDispatcher = dispatcher,
+            ioDispatcher = StandardTestDispatcher(testScheduler),
+            observerScope = backgroundScope,
         )
+        machine.onMicPermissionResult(granted = true)
+        advanceUntilIdle()
 
-        val state = machine.uiState.value
-        assertEquals(SessionPhase.IDLE, state.phase)
-        assertEquals(SpeakerSide.USER, state.activePane)
-        assertEquals(Language.ENGLISH, state.userLanguage)
-        assertEquals(Language.CHINESE, state.localLanguage)
-        assertNull(state.activeSpeaker)
-        assertEquals(0.75f, state.paneLayoutSpec().userWeight, 0.001f)
-        assertEquals(0.25f, state.paneLayoutSpec().localWeight, 0.001f)
-        assertTrue(state.paneLayoutSpec().userShowsLanguageSelector)
-        assertFalse(state.paneLayoutSpec().localShowsLanguageSelector)
-        assertFalse(state.hasMicPermission)
-        assertTrue(state.modelState is ModelReadinessState.Loading)
+        assertFalse(machine.uiState.value.isActivePairReady())
+        machine.onStartListening(SpeakerSide.USER)
+        advanceUntilIdle()
+
+        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
+        assertTrue(machine.uiState.value.showLanguageManager)
+        assertTrue(speech.started.isEmpty())
     }
 
     @Test
-    fun userSpeaks_transitionsListeningTranslatingSwitchedToLocalPaneAndCallsEnToZh() = runTest {
+    fun userSpeaks_showsRealtimeTranslationOnUserSideThenSwitchesToLocal() = runTest {
         val (machine, speech, mt) = createReadyStateMachine()
-        speech.partialToEmit = "Hello"
-        speech.finalResult = "Hello, how are you?"
-        mt.nextResult = "你好，你好吗？"
-        val gate = CompletableDeferred<Unit>()
-        mt.translateGate = gate
+        speech.partialToEmit = "Hello how are you"
+        speech.audioLevelToEmit = 0.65f
+        speech.finalResult = "Hello how are you today"
+        mt.resultsByInput["Hello how are you"] = "你好吗"
+        mt.resultsByInput["Hello how are you today"] = "你今天好吗"
 
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        // Active pane stays USER while holding so button doesn't jump under finger
+        machine.onStartListening(SpeakerSide.USER)
         assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
+        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
         assertEquals(SpeakerSide.USER, machine.uiState.value.activeSpeaker)
-        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
 
-        runCurrent()
-        assertEquals(listOf(Language.ENGLISH), speech.startedLanguages)
-        assertEquals("Hello", machine.uiState.value.partialTranscript)
-
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
+        // Advance past live-translation debounce (180ms)
+        advanceTimeBy(300)
         runCurrent()
 
-        assertEquals(SessionPhase.TRANSLATING, machine.uiState.value.phase)
-        assertEquals("Hello, how are you?", machine.uiState.value.sourceTranscript)
-        assertEquals("", machine.uiState.value.partialTranscript)
+        assertEquals("Hello how are you", machine.uiState.value.partialTranscript)
+        assertEquals("你好吗", machine.uiState.value.liveTranslatedText)
+        assertEquals(0.65f, machine.uiState.value.audioLevel, 0.01f)
 
-        // Late partial callback after release must not overwrite partialTranscript
-        speech.lastPartialCallback?.invoke("stale partial")
-        assertEquals("", machine.uiState.value.partialTranscript)
-
-        gate.complete(Unit)
-        advanceUntilIdle()
-
-        val switched = machine.uiState.value
-        assertEquals(SessionPhase.SWITCHED, switched.phase)
-        assertEquals(SpeakerSide.LOCAL, switched.activePane)
-        assertNull(switched.activeSpeaker)
-        assertEquals("Hello, how are you?", switched.sourceTranscript)
-        assertEquals("你好，你好吗？", switched.translatedText)
-        assertNull(switched.statusMessage)
-        assertNull(switched.errorMessage)
-        assertEquals(0.25f, switched.paneLayoutSpec().userWeight, 0.001f)
-        assertEquals(0.75f, switched.paneLayoutSpec().localWeight, 0.001f)
-        assertEquals(
-            listOf("Hello, how are you?" to TranslationDirection.EN_TO_ZH),
-            mt.calls,
-        )
-        assertTrue(speech.preloadedLanguages.contains(Language.CHINESE))
-    }
-
-    @Test
-    fun localReplies_transitionsBackToUserPaneAndCallsZhToEn() = runTest {
-        val (machine, speech, mt) = createReadyStateMachine()
-
-        // Turn 1: User speaks -> Local pane becomes active 3/4
-        speech.finalResult = "Where is the exit?"
-        mt.nextResult = "出口在哪里？"
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
-
-        // Turn 2: Local replies -> User pane becomes active 3/4
-        speech.finalResult = "请直走然后左转。"
-        mt.nextResult = "Please go straight and turn left."
-        val gate = CompletableDeferred<Unit>()
-        mt.translateGate = gate
-
-        machine.onPushToSpeakPressed(SpeakerSide.LOCAL)
-        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
-        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activeSpeaker)
-        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
-        runCurrent()
-
-        machine.onPushToSpeakReleased(SpeakerSide.LOCAL)
-        runCurrent()
-        assertEquals(SessionPhase.TRANSLATING, machine.uiState.value.phase)
-
-        gate.complete(Unit)
-        advanceUntilIdle()
-
-        val finalState = machine.uiState.value
-        assertEquals(SessionPhase.SWITCHED, finalState.phase)
-        assertEquals(SpeakerSide.USER, finalState.activePane)
-        assertNull(finalState.activeSpeaker)
-        assertEquals("请直走然后左转。", finalState.sourceTranscript)
-        assertEquals("Please go straight and turn left.", finalState.translatedText)
-        assertEquals(0.75f, finalState.paneLayoutSpec().userWeight, 0.001f)
-        assertEquals(0.25f, finalState.paneLayoutSpec().localWeight, 0.001f)
-        assertEquals(
-            "请直走然后左转。" to TranslationDirection.ZH_TO_EN,
-            mt.calls.last(),
-        )
-        assertEquals(Language.ENGLISH, speech.preloadedLanguages.last())
-    }
-
-    @Test
-    fun inactiveQuarterPaneSpeaker_speakingDirectlyTriggersOppositeThreeQuarterPane() = runTest {
-        val (machine, speech, mt) = createReadyStateMachine()
-
-        // Initially activePane == USER (0.75), so LOCAL is in the inactive 0.25 pane.
-        speech.finalResult = "你好"
-        mt.nextResult = "Hello"
-        machine.onPushToSpeakPressed(SpeakerSide.LOCAL)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.LOCAL)
-        advanceUntilIdle()
-
-        assertEquals(SessionPhase.SWITCHED, machine.uiState.value.phase)
-        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
-        assertEquals(0.75f, machine.uiState.value.paneLayoutSpec().userWeight, 0.001f)
-        assertEquals("Hello", machine.uiState.value.translatedText)
-        assertEquals("你好" to TranslationDirection.ZH_TO_EN, mt.calls.last())
-
-        // Now switch to LOCAL active (0.75), putting USER in the inactive 0.25 pane.
-        speech.finalResult = "Thank you"
-        mt.nextResult = "谢谢"
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
-        assertEquals(0.25f, machine.uiState.value.paneLayoutSpec().userWeight, 0.001f)
-
-        // USER speaks directly from the inactive 0.25 pane -> switches to opposite 0.75 pane (LOCAL).
-        speech.finalResult = "Excuse me"
-        mt.nextResult = "打扰一下"
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
+        // Finish speaking -> switches to LOCAL 3/4 with turn added to history
+        machine.onStopListening(SpeakerSide.USER)
         advanceUntilIdle()
 
         val state = machine.uiState.value
         assertEquals(SessionPhase.SWITCHED, state.phase)
         assertEquals(SpeakerSide.LOCAL, state.activePane)
         assertEquals(0.75f, state.paneLayoutSpec().localWeight, 0.001f)
-        assertEquals("打扰一下", state.translatedText)
-        assertEquals("Excuse me" to TranslationDirection.EN_TO_ZH, mt.calls.last())
+        assertEquals(1, state.history.size)
+        assertEquals("Hello how are you today", state.history.first().sourceText)
+        assertEquals("你今天好吗", state.history.first().translatedText)
     }
 
     @Test
-    fun swapLanguages_swapsAndClearsWhenResting_andIsBlockedDuringListeningAndTranslating() = runTest {
-        val (machine, speech, mt) = createReadyStateMachine()
-        val gate = CompletableDeferred<Unit>()
-        mt.translateGate = gate
-        speech.finalResult = "Good morning"
-        mt.nextResult = "早上好"
-
-        // Blocked during LISTENING
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        runCurrent()
-        machine.onSwapLanguages()
-        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
-        assertEquals(Language.ENGLISH, machine.uiState.value.userLanguage)
-        assertEquals(Language.CHINESE, machine.uiState.value.localLanguage)
-
-        // Blocked during TRANSLATING
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
-        runCurrent()
-        assertEquals(SessionPhase.TRANSLATING, machine.uiState.value.phase)
-        machine.onSwapLanguages()
-        assertEquals(SessionPhase.TRANSLATING, machine.uiState.value.phase)
-        assertEquals(Language.ENGLISH, machine.uiState.value.userLanguage)
-
-        gate.complete(Unit)
-        advanceUntilIdle()
-        assertEquals(SessionPhase.SWITCHED, machine.uiState.value.phase)
-        assertEquals("早上好", machine.uiState.value.translatedText)
-
-        // Allowed in SWITCHED: swaps languages, clears translation, resets to IDLE, preloads new active language
-        speech.preloadedLanguages.clear()
-        machine.onSwapLanguages()
-        advanceUntilIdle()
-
-        val swapped = machine.uiState.value
-        assertEquals(SessionPhase.IDLE, swapped.phase)
-        assertEquals(Language.CHINESE, swapped.userLanguage)
-        assertEquals(Language.ENGLISH, swapped.localLanguage)
-        assertEquals("", swapped.partialTranscript)
-        assertEquals("", swapped.sourceTranscript)
-        assertEquals("", swapped.translatedText)
-        assertNull(swapped.statusMessage)
-        assertNull(swapped.errorMessage)
-        assertEquals(listOf(swapped.languageFor(swapped.activePane)), speech.preloadedLanguages)
-    }
-
-    @Test
-    fun emptySpeechRecovery_setsNoSpeechHintWithoutSwitchingPanes() = runTest {
+    fun userTalksAgainAfterSwitchingToLocal_swapsBackToUserAndKeepsBothPreviousAndNewTranslations() = runTest {
         val (machine, speech, mt) = createReadyStateMachine()
 
-        // Blank speech from IDLE -> stays IDLE on USER pane
-        speech.finalResult = "   "
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
-        advanceUntilIdle()
-
-        val idleRecovery = machine.uiState.value
-        assertEquals(SessionPhase.IDLE, idleRecovery.phase)
-        assertEquals(SpeakerSide.USER, idleRecovery.activePane)
-        assertNull(idleRecovery.activeSpeaker)
-        assertEquals(LocalizedStrings.noSpeechHint(Language.ENGLISH), idleRecovery.statusMessage)
-        assertTrue(mt.calls.isEmpty())
-
-        // Valid turn puts us in SWITCHED on LOCAL pane
-        speech.finalResult = "Water please"
-        mt.nextResult = "请给我水"
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SessionPhase.SWITCHED, machine.uiState.value.phase)
-        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
-
-        // Blank speech from SWITCHED -> restores SWITCHED on LOCAL pane without losing translation
-        speech.finalResult = ""
-        machine.onPushToSpeakPressed(SpeakerSide.LOCAL)
-        advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.LOCAL)
-        advanceUntilIdle()
-
-        val switchedRecovery = machine.uiState.value
-        assertEquals(SessionPhase.SWITCHED, switchedRecovery.phase)
-        assertEquals(SpeakerSide.LOCAL, switchedRecovery.activePane)
-        assertNull(switchedRecovery.activeSpeaker)
-        assertEquals("请给我水", switchedRecovery.translatedText)
-        assertEquals(LocalizedStrings.noSpeechHint(Language.CHINESE), switchedRecovery.statusMessage)
-    }
-
-    @Test
-    fun translationFailure_setsErrorMessageAndRecoversToIdle() = runTest {
-        val (machine, speech, mt) = createReadyStateMachine()
+        // First User turn -> switches to LOCAL
         speech.finalResult = "Hello"
-        mt.nextError = IllegalStateException("ONNX runtime failure")
-
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
+        mt.nextResult = "你好"
+        machine.onStartListening(SpeakerSide.USER)
         advanceUntilIdle()
-        machine.onPushToSpeakReleased(SpeakerSide.USER)
+        machine.onStopListening(SpeakerSide.USER)
+        advanceUntilIdle()
+        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
+        assertEquals(1, machine.uiState.value.history.size)
+
+        // User wants to talk more -> pressing User Speak immediately switches back to USER 3/4
+        speech.partialToEmit = "Where is the exit"
+        speech.finalResult = "Where is the exit"
+        mt.resultsByInput["Where is the exit"] = "出口在哪里"
+        machine.onStartListening(SpeakerSide.USER)
+
+        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
+        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
+        assertEquals(0.75f, machine.uiState.value.paneLayoutSpec().userWeight, 0.001f)
+
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals("出口在哪里", machine.uiState.value.liveTranslatedText)
+
+        // Release -> switches to LOCAL 3/4 showing BOTH previous ("你好") and new ("出口在哪里") translations
+        machine.onStopListening(SpeakerSide.USER)
         advanceUntilIdle()
 
-        val failedState = machine.uiState.value
-        assertEquals(SessionPhase.IDLE, failedState.phase)
-        assertEquals(SpeakerSide.USER, failedState.activePane)
-        assertNull(failedState.activeSpeaker)
-        assertEquals("ONNX runtime failure", failedState.errorMessage)
+        val state = machine.uiState.value
+        assertEquals(SpeakerSide.LOCAL, state.activePane)
+        assertEquals(2, state.history.size)
+        assertEquals("你好", state.history[0].translatedText)
+        assertEquals("出口在哪里", state.history[1].translatedText)
+    }
 
+    @Test
+    fun localSpeakButton_immediatelySwitchesToLocalPaneShowsRealtimeListeningThenSwitchesToUser() = runTest {
+        val (machine, speech, mt) = createReadyStateMachine()
+        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
+
+        // User taps/holds Local Speak button on User side -> screen immediately switches to LOCAL 3/4
+        speech.partialToEmit = "请问洗手间在哪里"
+        speech.finalResult = "请问洗手间在哪里"
+        mt.resultsByInput["请问洗手间在哪里"] = "Where is the restroom?"
+
+        machine.onStartListening(SpeakerSide.LOCAL)
+        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
+        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activePane)
+        assertEquals(SpeakerSide.LOCAL, machine.uiState.value.activeSpeaker)
+        assertEquals(0.75f, machine.uiState.value.paneLayoutSpec().localWeight, 0.001f)
+
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals("请问洗手间在哪里", machine.uiState.value.partialTranscript)
+        assertEquals("Where is the restroom?", machine.uiState.value.liveTranslatedText)
+
+        machine.onStopListening(SpeakerSide.LOCAL)
+        advanceUntilIdle()
+
+        val state = machine.uiState.value
+        assertEquals(SessionPhase.SWITCHED, state.phase)
+        assertEquals(SpeakerSide.USER, state.activePane)
+        assertEquals(0.75f, state.paneLayoutSpec().userWeight, 0.001f)
+        assertEquals(1, state.history.size)
+        assertEquals(SpeakerSide.LOCAL, state.history.first().speakerSide)
+        assertEquals("Where is the restroom?", state.history.first().translatedText)
+    }
+
+    @Test
+    fun handsFreeLock_keepsListeningUntilSecondStop() = runTest {
+        val (machine, speech, mt) = createReadyStateMachine()
+        speech.finalResult = "Thank you very much"
+        mt.nextResult = "非常感谢"
+
+        machine.onStartListening(SpeakerSide.USER)
+        runCurrent()
+        assertFalse(machine.uiState.value.isHandsFreeLocked)
+
+        machine.onLockHandsFree(SpeakerSide.USER)
+        assertTrue(machine.uiState.value.isHandsFreeLocked)
+        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
+
+        machine.onStopListening(SpeakerSide.USER)
+        advanceUntilIdle()
+
+        assertFalse(machine.uiState.value.isHandsFreeLocked)
+        assertEquals(SessionPhase.SWITCHED, machine.uiState.value.phase)
+        assertEquals("非常感谢", machine.uiState.value.history.last().translatedText)
+    }
+
+    @Test
+    fun emptySpeechAndTranslationErrorRecoverCleanly() = runTest {
+        val (machine, speech, mt) = createReadyStateMachine()
+
+        // Blank speech
+        speech.finalResult = "   "
+        machine.onStartListening(SpeakerSide.USER)
+        advanceUntilIdle()
+        machine.onStopListening(SpeakerSide.USER)
+        advanceUntilIdle()
+
+        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
+        assertEquals(LocalizedStrings.noSpeechHint(Language.ENGLISH), machine.uiState.value.statusMessage)
+        assertTrue(machine.uiState.value.history.isEmpty())
+
+        // Translation error
+        speech.finalResult = "Hello"
+        mt.nextError = IllegalStateException("Model error")
+        machine.onStartListening(SpeakerSide.USER)
+        advanceUntilIdle()
+        machine.onStopListening(SpeakerSide.USER)
+        advanceUntilIdle()
+
+        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
+        assertEquals("Model error", machine.uiState.value.errorMessage)
         machine.onDismissError()
         assertNull(machine.uiState.value.errorMessage)
     }
 
     @Test
-    fun permissionAndModelReadinessGating_preventsListeningUntilReadyAndGranted() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val speech = FakeSpeechRecognizerEngine()
-        val machine = TranslatorStateMachine(
-            speechEngine = speech,
-            translationEngine = FakeTranslationEngine(),
-            scope = this,
-            ioDispatcher = dispatcher,
-        )
-
-        // Loading + no permission
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
+    fun selectLanguagePairAndClearHistoryWorkCleanly() = runTest {
+        val (machine, speech, mt) = createReadyStateMachine()
+        speech.finalResult = "Good morning"
+        mt.nextResult = "早上好"
+        machine.onStartListening(SpeakerSide.USER)
         advanceUntilIdle()
+        machine.onStopListening(SpeakerSide.USER)
+        advanceUntilIdle()
+        assertEquals(1, machine.uiState.value.history.size)
+
+        machine.onClearHistory()
+        assertTrue(machine.uiState.value.history.isEmpty())
         assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
-        assertTrue(speech.startedLanguages.isEmpty())
+        assertEquals(SpeakerSide.USER, machine.uiState.value.activePane)
 
-        // Ready + no permission
-        machine.onModelStateChanged(ModelReadinessState.Ready)
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
+        machine.onSelectLanguagePair(Language.JAPANESE)
         advanceUntilIdle()
-        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
-        assertTrue(speech.startedLanguages.isEmpty())
-
-        // Loading + permission granted
-        machine.onModelStateChanged(ModelReadinessState.Loading(0.5f, "Extracting"))
-        machine.onMicPermissionResult(granted = true)
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
-        assertTrue(speech.startedLanguages.isEmpty())
-
-        // Error + permission granted
-        machine.onModelStateChanged(ModelReadinessState.Error("Corrupt asset"))
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SessionPhase.IDLE, machine.uiState.value.phase)
-        assertTrue(speech.startedLanguages.isEmpty())
-
-        // Ready + permission granted -> succeeds
-        machine.onModelStateChanged(ModelReadinessState.Ready)
-        machine.onPushToSpeakPressed(SpeakerSide.USER)
-        advanceUntilIdle()
-        assertEquals(SessionPhase.LISTENING, machine.uiState.value.phase)
-        assertEquals(listOf(Language.ENGLISH), speech.startedLanguages)
+        assertEquals(Language.ENGLISH, machine.uiState.value.userLanguage)
+        assertEquals(Language.JAPANESE, machine.uiState.value.localLanguage)
     }
 }

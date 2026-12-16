@@ -3,24 +3,22 @@ package com.duoparlo.state
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.duoparlo.assets.AndroidModelAssetManager
-import com.duoparlo.domain.ModelReadinessState
+import com.duoparlo.assets.HttpModelDownloadRepository
+import com.duoparlo.domain.Language
 import com.duoparlo.domain.SpeakerSide
+import com.duoparlo.domain.SpeechEngineType
 import com.duoparlo.domain.TranslatorUiState
 import com.duoparlo.ml.mt.OpusMtTranslator
-import com.duoparlo.ml.stt.VoskSpeechRecognizerEngine
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import com.duoparlo.ml.stt.SherpaOnnxSpeechRecognizerEngine
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 
 class DuoParloViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val assetManager = AndroidModelAssetManager(application.applicationContext)
-    private val speechEngine = VoskSpeechRecognizerEngine()
+    private val modelRepository = HttpModelDownloadRepository(application.applicationContext)
+    private val speechEngine = SherpaOnnxSpeechRecognizerEngine()
     private val translationEngine = OpusMtTranslator()
     private val stateMachine = TranslatorStateMachine(
+        modelRepository = modelRepository,
         speechEngine = speechEngine,
         translationEngine = translationEngine,
         scope = viewModelScope,
@@ -28,126 +26,55 @@ class DuoParloViewModel(application: Application) : AndroidViewModel(application
 
     val uiState: StateFlow<TranslatorUiState> = stateMachine.uiState
 
-    private var modelSetupJob: Job? = null
-
-    @Volatile
-    private var enginesInitializing: Boolean = false
-
     init {
-        viewModelScope.launch {
-            assetManager.progress.collect { assetState ->
-                when (assetState) {
-                    is ModelReadinessState.Loading -> {
-                        if (!enginesInitializing) {
-                            stateMachine.onModelStateChanged(
-                                assetState.copy(
-                                    progress = (assetState.progress * 0.8f).coerceIn(0f, 0.8f),
-                                )
-                            )
-                        }
-                    }
-
-                    is ModelReadinessState.Ready -> {
-                        // Delay Ready until both engines are initialized and initial language is preloaded.
-                    }
-
-                    is ModelReadinessState.Error -> {
-                        if (!enginesInitializing) {
-                            stateMachine.onModelStateChanged(assetState)
-                        }
-                    }
-                }
-            }
-        }
-        startModelSetup()
+        modelRepository.refreshInstalledStates()
     }
 
-    fun startModelSetup() {
-        if (uiState.value.modelState is ModelReadinessState.Ready) return
-        if (modelSetupJob?.isActive == true) return
+    fun onStartListening(side: SpeakerSide) = stateMachine.onStartListening(side)
 
-        enginesInitializing = false
-        stateMachine.onModelStateChanged(
-            ModelReadinessState.Loading(
-                progress = 0f,
-                stepDescription = "Preparing offline models...",
-            )
-        )
+    fun onLockHandsFree(side: SpeakerSide) = stateMachine.onLockHandsFree(side)
 
-        modelSetupJob = viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val paths = assetManager.ensureModelsExtracted()
-                enginesInitializing = true
+    fun onStopListening(side: SpeakerSide) = stateMachine.onStopListening(side)
 
-                stateMachine.onModelStateChanged(
-                    ModelReadinessState.Loading(
-                        progress = 0.85f,
-                        stepDescription = "Initializing speech engine...",
-                    )
-                )
-                speechEngine.initialize(paths)
+    fun onSwapLanguages() = stateMachine.onSwapLanguages()
 
-                stateMachine.onModelStateChanged(
-                    ModelReadinessState.Loading(
-                        progress = 0.92f,
-                        stepDescription = "Initializing offline translator...",
-                    )
-                )
-                translationEngine.initialize(paths)
+    fun onSelectLanguagePair(nonEnglishLanguage: Language) =
+        stateMachine.onSelectLanguagePair(nonEnglishLanguage)
 
-                stateMachine.onModelStateChanged(
-                    ModelReadinessState.Loading(
-                        progress = 0.97f,
-                        stepDescription = "Loading initial speech model...",
-                    )
-                )
-                val initialLanguage = uiState.value.languageFor(uiState.value.activePane)
-                speechEngine.preloadLanguage(initialLanguage)
+    fun onSelectSpeechEngine(engine: SpeechEngineType) =
+        stateMachine.onSelectSpeechEngine(engine)
 
-                stateMachine.onModelStateChanged(ModelReadinessState.Ready)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                enginesInitializing = false
-                stateMachine.onModelStateChanged(
-                    ModelReadinessState.Error(
-                        message = e.message?.takeIf { it.isNotBlank() }
-                            ?: "Failed to prepare offline models",
-                    )
-                )
-            }
-        }
-    }
+    fun onClearHistory() = stateMachine.onClearHistory()
 
-    fun retryModelSetup() {
-        if (uiState.value.modelState is ModelReadinessState.Ready) return
-        if (modelSetupJob?.isActive == true) return
-        startModelSetup()
-    }
+    fun onOpenLanguageManager() = stateMachine.onOpenLanguageManager()
 
-    fun onPushToSpeakPressed(side: SpeakerSide) {
-        stateMachine.onPushToSpeakPressed(side)
-    }
+    fun onDismissLanguageManager() = stateMachine.onDismissLanguageManager()
 
-    fun onPushToSpeakReleased(side: SpeakerSide) {
-        stateMachine.onPushToSpeakReleased(side)
-    }
+    fun onDownloadSpeechEngine(engine: SpeechEngineType) =
+        stateMachine.onDownloadSpeechEngine(engine)
 
-    fun onSwapLanguages() {
-        stateMachine.onSwapLanguages()
-    }
+    fun onCancelSpeechDownload(engine: SpeechEngineType) =
+        stateMachine.onCancelSpeechDownload(engine)
 
-    fun onMicPermissionResult(granted: Boolean, permanentlyDenied: Boolean = false) {
+    fun onDeleteSpeechEngine(engine: SpeechEngineType) =
+        stateMachine.onDeleteSpeechEngine(engine)
+
+    fun onDownloadLanguagePack(language: Language) =
+        stateMachine.onDownloadLanguagePack(language)
+
+    fun onCancelLanguageDownload(language: Language) =
+        stateMachine.onCancelLanguageDownload(language)
+
+    fun onDeleteLanguagePack(language: Language) =
+        stateMachine.onDeleteLanguagePack(language)
+
+    fun onMicPermissionResult(granted: Boolean, permanentlyDenied: Boolean = false) =
         stateMachine.onMicPermissionResult(granted, permanentlyDenied)
-    }
 
-    fun onDismissError() {
-        stateMachine.onDismissError()
-    }
+    fun onDismissError() = stateMachine.onDismissError()
 
     override fun onCleared() {
         super.onCleared()
-        modelSetupJob?.cancel()
         runCatching { speechEngine.cancel() }
         runCatching { speechEngine.close() }
         runCatching { translationEngine.close() }

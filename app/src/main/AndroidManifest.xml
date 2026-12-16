@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Strictly offline: ONLY microphone permission is declared (NO INTERNET) -->
+    <!-- Microphone for on-device speech capture -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Used ONLY to download user-selected offline language & speech packs; all recognition and translation run 100% offline -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature
         android:name="android.hardware.microphone"
